@@ -1,0 +1,12 @@
+"DirectSoundCreate",
+"DirectSoundEnumerateA",
+"DirectSoundEnumerateW",
+"DllCanUnloadNow",
+"DllGetClassObject",
+"DirectSoundCaptureCreate",
+"DirectSoundCaptureEnumerateA",
+"DirectSoundCaptureEnumerateW",
+"GetDeviceID",
+"DirectSoundFullDuplexCreate",
+"DirectSoundCreate8",
+"DirectSoundCaptureCreate8"

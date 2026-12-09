@@ -11,6 +11,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstring>
+#include <cctype>
 #include "memory.h"
 #include <thread>
 
