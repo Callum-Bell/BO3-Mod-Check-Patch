@@ -230,11 +230,222 @@ static bool CallSitesLookValid(const std::vector<uintptr_t>& addrs)
 // ---------------------------------------------------------------------------
 
 
-// The rank parts of the game are asking if a mod is loaded
-// So we run the og func (some mods need it) and return false anyway
-bool isModLoadedRedirect()
+// ---------------------------------------------------------------------------
+// Compatibility list
+//
+// Some mods (e.g. EXTINCTION, which has its own ranks/prestige and keeps its loadouts
+// in the mod's offline stats) need the game to know a mod is loaded. With the rank-up
+// patch the session runs as online/ranked instead, and their map freezes on the loading
+// screen. While a mod from the list is loaded, the hooks below give the game's real
+// answer, so the mod runs exactly as it would without the plugin. Every other mod
+// still gets rank-up.
+//
+// List: plugins\BO3-Mod-Check-Patch.ini (workshop IDs or mod folder names).
+// ---------------------------------------------------------------------------
+
+static const char* const kBuiltInIncompatible[] = {
+    "3838619905",   // EXTINCTION BlackOpsIII MOD (own rank/prestige system)
+};
+
+static std::vector<std::string> g_incompatible;   // lower-case IDs + folder names
+static const volatile char* g_activeMod = nullptr; // game's "loaded mod" name, if verified
+static volatile LONG g_compatCacheHash = 0;
+static volatile LONG g_compatCacheResult = 0;
+
+static std::string ToLower(std::string v)
 {
-	return false;
+    for (char& c : v) c = (char)tolower((unsigned char)c);
+    return v;
+}
+
+static std::string Trim(const std::string& v)
+{
+    size_t a = v.find_first_not_of(" \t\r\n\"");
+    if (a == std::string::npos) return "";
+    size_t b = v.find_last_not_of(" \t\r\n\"");
+    return v.substr(a, b - a + 1);
+}
+
+// <library>\steamapps\workshop\content\311210\<id>\workshop.json -> "FolderName"
+static std::string FolderNameForWorkshopId(const std::string& id)
+{
+    char path[MAX_PATH] = { 0 };
+    GetModuleFileNameA(GetModuleHandleA(nullptr), path, MAX_PATH);   // ...\steamapps\common\<game>\BlackOps3.exe
+    std::string p = path;
+    size_t at = ToLower(p).rfind("\\steamapps\\common\\");
+    if (at == std::string::npos) return "";
+    p = p.substr(0, at) + "\\steamapps\\workshop\\content\\311210\\" + id + "\\workshop.json";
+
+    FILE* f = nullptr;
+    if (fopen_s(&f, p.c_str(), "rb") != 0 || !f) return "";
+    std::string json;
+    char buf[1024];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && json.size() < 64 * 1024) json.append(buf, n);
+    fclose(f);
+
+    size_t k = json.find("\"FolderName\"");
+    if (k == std::string::npos) return "";
+    size_t colon = json.find(':', k);
+    if (colon == std::string::npos) return "";
+    size_t q1 = json.find('"', colon + 1);
+    size_t q2 = q1 == std::string::npos ? q1 : json.find('"', q1 + 1);
+    if (q2 == std::string::npos) return "";
+    return json.substr(q1 + 1, q2 - q1 - 1);
+}
+
+static void AddIncompatible(const std::string& entry)
+{
+    std::string e = ToLower(Trim(entry));
+    if (e.empty()) return;
+    g_incompatible.push_back(e);
+    if (e.find_first_not_of("0123456789") == std::string::npos)
+    {
+        std::string folder = ToLower(FolderNameForWorkshopId(e));
+        if (!folder.empty())
+        {
+            g_incompatible.push_back(folder);
+            Log("Compatibility list: %s (folder \"%s\")", e.c_str(), folder.c_str());
+            return;
+        }
+        Log("Compatibility list: %s (not installed, or no workshop.json)", e.c_str());
+        return;
+    }
+    Log("Compatibility list: \"%s\"", e.c_str());
+}
+
+static void LoadCompatList(HMODULE self)
+{
+    char path[MAX_PATH] = { 0 };
+    GetModuleFileNameA(self, path, MAX_PATH);
+    char* dot = strrchr(path, '.');
+    if (dot) strcpy_s(dot, MAX_PATH - (dot - path), ".ini");
+
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "r") != 0 || !f)
+    {
+        Log("No BO3-Mod-Check-Patch.ini - using the built-in compatibility list");
+        for (const char* e : kBuiltInIncompatible) AddIncompatible(e);
+        return;
+    }
+    char line[512];
+    while (fgets(line, sizeof(line), f))
+    {
+        std::string l = line;
+        size_t c = l.find_first_of(";#");
+        if (c != std::string::npos) l = l.substr(0, c);
+        l = Trim(l);
+        if (l.empty() || l[0] == '[') continue;
+        AddIncompatible(l);
+    }
+    fclose(f);
+}
+
+// The game keeps the loaded mod's name in a global string; both of its "is a mod
+// loaded?" functions just test it for non-empty. Its address is taken from an
+// unhooked instruction (cmp byte ptr [rip+x], 0 in the mod fastfile loader) so a
+// different game build can't make us read the wrong memory.
+static void FindActiveModString()
+{
+    const uint8_t* ins = reinterpret_cast<const uint8_t*>(0x1420C927D_offset);
+    const uintptr_t expected = 0x15670DDA4_offset;
+    if (ins[0] == 0x80 && ins[1] == 0x3D && ins[6] == 0x00)
+    {
+        int32_t rel;
+        memcpy(&rel, ins + 2, 4);
+        if (reinterpret_cast<uintptr_t>(ins) + 7 + rel == expected)
+        {
+            g_activeMod = reinterpret_cast<const volatile char*>(expected);
+            return;
+        }
+    }
+    Log("Couldn't verify the game's loaded-mod variable - compatibility list disabled");
+}
+
+static void CopyActiveMod(char* out, size_t outSize)
+{
+    out[0] = 0;
+    if (!g_activeMod) return;
+    size_t i = 0;
+    for (; i + 1 < outSize; ++i)
+    {
+        char c = g_activeMod[i];
+        if (!c) break;
+        out[i] = c;
+    }
+    out[i] = 0;
+}
+
+static LONG HashName(const char* v)
+{
+    uint32_t h = 2166136261u;
+    for (; *v; ++v) h = (h ^ (uint8_t)tolower((unsigned char)*v)) * 16777619u;
+    return (LONG)(h | 1);
+}
+
+// True while a mod from the compatibility list is loaded. Called from the hooks, so no I/O.
+static bool CompatModActive()
+{
+    if (!g_activeMod || !g_activeMod[0]) return false;
+    char name[128];
+    CopyActiveMod(name, sizeof(name));
+    const LONG h = HashName(name);
+    if (h == g_compatCacheHash) return g_compatCacheResult != 0;
+
+    const std::string n = ToLower(name);
+    bool hit = false;
+    for (const auto& e : g_incompatible)
+    {
+        // match "extinction", "mods/extinction", "...\3838619905", etc.
+        if (n == e || (n.size() > e.size() && n.compare(n.size() - e.size(), e.size(), e) == 0 &&
+            (n[n.size() - e.size() - 1] == '/' || n[n.size() - e.size() - 1] == '\\')))
+        {
+            hit = true;
+            break;
+        }
+    }
+    InterlockedExchange(&g_compatCacheResult, hit ? 1 : 0);
+    InterlockedExchange(&g_compatCacheHash, h);
+    return hit;
+}
+
+// Logs when the loaded mod changes, so it's easy to see what name to put in the .ini
+static void WatchActiveMod()
+{
+    std::string last = "\x01";
+    for (;;)
+    {
+        char name[128];
+        CopyActiveMod(name, sizeof(name));
+        if (last != name)
+        {
+            last = name;
+            if (!name[0]) Log("No mod loaded - rank-up active");
+            else Log("Mod loaded: \"%s\" - %s", name,
+                CompatModActive() ? "on the compatibility list, rank-up OFF for this mod" : "rank-up active");
+        }
+        Sleep(1000);
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+using IsModLoaded_t = bool (*)();
+static IsModLoaded_t g_origModCheck1 = nullptr;   // trampoline for 0x1420C9420
+static IsModLoaded_t g_modCheck2 = nullptr;       // 0x1420C88A0 (what the 20 call sites call)
+
+// The rank parts of the game are asking if a mod is loaded - tell them no,
+// unless the loaded mod needs the real answer (compatibility list)
+static bool isModLoadedRedirect()
+{
+    if (CompatModActive() && g_origModCheck1) return g_origModCheck1();
+    return false;
+}
+
+static bool isModLoadedCallSiteRedirect()
+{
+    if (CompatModActive() && g_modCheck2) return g_modCheck2();
+    return false;
 }
 
 
@@ -291,14 +502,22 @@ DWORD WINAPI attach(_In_ LPVOID lpParameter)
         return 0;
     }
 
-    bmem::createJump(isModLoadedFunc1, (uintptr_t)isModLoadedRedirect);
+    LoadCompatList(static_cast<HMODULE>(lpParameter));
+    FindActiveModString();
+    g_modCheck2 = reinterpret_cast<IsModLoaded_t>(0x1420C88A0_offset);
+
+    if (MH_CreateHook(reinterpret_cast<LPVOID>(isModLoadedFunc1), reinterpret_cast<LPVOID>(&isModLoadedRedirect),
+        reinterpret_cast<LPVOID*>(&g_origModCheck1)) == MH_OK)
+        MH_EnableHook(reinterpret_cast<LPVOID>(isModLoadedFunc1));
 
 	for (uintptr_t address : isModLoadedAddrs)
 	{
-		bmem::createCall(address, (uintptr_t)isModLoadedRedirect);
+		bmem::createCall(address, (uintptr_t)isModLoadedCallSiteRedirect);
 	}
 
     Log("Patched mod check function + %u call sites", (unsigned)isModLoadedAddrs.size());
+
+    if (g_activeMod) WatchActiveMod();   // runs for the rest of the session
     return 0;
 }
 
