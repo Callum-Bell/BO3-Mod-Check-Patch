@@ -38,20 +38,7 @@ std::vector<std::thread> threads;
 // ---------------------------------------------------------------------------
 
 static char g_logPath[MAX_PATH] = { 0 };
-
-static void InitLog(HMODULE self)
-{
-    // Log next to this .asi (plugins\BO3-Mod-Check-Patch.log)
-    char path[MAX_PATH] = { 0 };
-    if (!GetModuleFileNameA(self, path, MAX_PATH)) return;
-    char* dot = strrchr(path, '.');
-    if (dot) strcpy_s(dot, MAX_PATH - (dot - path), ".log");
-    else return;
-    strcpy_s(g_logPath, path);
-
-    FILE* f = nullptr;
-    if (fopen_s(&f, g_logPath, "w") == 0 && f) fclose(f); // fresh log each launch
-}
+static ULONGLONG g_t0 = 0;
 
 static void Log(const char* fmt, ...)
 {
@@ -59,13 +46,44 @@ static void Log(const char* fmt, ...)
     FILE* f = nullptr;
     if (fopen_s(&f, g_logPath, "a") != 0 || !f) return;
 
-    fprintf(f, "[%8llu ms] ", (unsigned long long)GetTickCount64());
+    fprintf(f, "[+%6llu ms] ", (unsigned long long)(GetTickCount64() - g_t0));
     va_list args;
     va_start(args, fmt);
     vfprintf(f, fmt, args);
     va_end(args);
     fputc('\n', f);
     fclose(f);
+}
+
+static void InitLog(HMODULE self)
+{
+    g_t0 = GetTickCount64();
+
+    // Log next to this .asi (plugins\BO3-Mod-Check-Patch.log), kept across launches
+    char path[MAX_PATH] = { 0 };
+    if (!GetModuleFileNameA(self, path, MAX_PATH)) return;
+    char* dot = strrchr(path, '.');
+    if (dot) strcpy_s(dot, MAX_PATH - (dot - path), ".log");
+    else return;
+    strcpy_s(g_logPath, path);
+
+    // Start over once it gets big
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExA(g_logPath, GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 256 * 1024)
+    {
+        FILE* f = nullptr;
+        if (fopen_s(&f, g_logPath, "w") == 0 && f) fclose(f);
+    }
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    FILE* f = nullptr;
+    if (fopen_s(&f, g_logPath, "a") == 0 && f)
+    {
+        fprintf(f, "\n===== Launch %04u-%02u-%02u %02u:%02u:%02u (pid %lu) =====\n",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, GetCurrentProcessId());
+        fclose(f);
+    }
 }
 
 typedef LONG(NTAPI* NtQueryInformationThread_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
@@ -123,18 +141,42 @@ static void WaitForT7PatchBypass()
     ULONGLONG t7patchSeenAt = 0;
     bool loaderThreadHandled = false;
 
+    // t7patchloader waits for this game variable to become non-zero before loading t7patch.dll
+    const auto gameBase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+    const auto loaderTrigger = reinterpret_cast<volatile uint64_t*>(gameBase + 0x1686E948);
+    bool triggerSeen = false;
+
     while (GetTickCount64() < giveUpAt)
     {
         HMODULE loader = GetModuleHandleA("t7patchloader.asi");
         HMODULE t7patch = GetModuleHandleA("t7patch.dll");
+
+        if (!triggerSeen && *loaderTrigger)
+        {
+            triggerSeen = true;
+            Log("Game variable t7patchloader waits on is now set (0x%llX)", (unsigned long long)*loaderTrigger);
+        }
 
         if (loader && !loaderThreadHandled)
         {
             if (HANDLE h = FindThreadStartedInModule(loader))
             {
                 // That thread returns right after T7Patch installs its Arxan bypass.
-                const DWORD remaining = (DWORD)(giveUpAt - GetTickCount64());
-                const DWORD r = WaitForSingleObject(h, remaining);
+                DWORD r = WAIT_TIMEOUT;
+                bool t7Logged = false;
+                while (GetTickCount64() < giveUpAt && (r = WaitForSingleObject(h, 50)) == WAIT_TIMEOUT)
+                {
+                    if (!triggerSeen && *loaderTrigger)
+                    {
+                        triggerSeen = true;
+                        Log("Game variable t7patchloader waits on is now set (0x%llX)", (unsigned long long)*loaderTrigger);
+                    }
+                    if (!t7Logged && GetModuleHandleA("t7patch.dll"))
+                    {
+                        t7Logged = true;
+                        Log("t7patch.dll loaded - T7Patch installs its Arxan bypass ~2 s from now");
+                    }
+                }
                 CloseHandle(h);
                 loaderThreadHandled = true;
 
@@ -198,8 +240,9 @@ bool isModLoadedRedirect()
 
 DWORD WINAPI attach(_In_ LPVOID lpParameter)
 {
-    InitLog(static_cast<HMODULE>(lpParameter));
-    Log("BO3-Mod-Check-Patch (startup-race fix) loaded - waiting for T7Patch");
+    Log("Plugin thread running - waiting for T7Patch (t7patchloader.asi %s, t7patch.dll %s)",
+        GetModuleHandleA("t7patchloader.asi") ? "loaded" : "not loaded yet",
+        GetModuleHandleA("t7patch.dll") ? "loaded" : "not loaded yet");
 
     WaitForT7PatchBypass();
 
@@ -262,10 +305,14 @@ DWORD WINAPI attach(_In_ LPVOID lpParameter)
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH)
     {
+        InitLog(hinstDLL);
+        Log("BO3-Mod-Check-Patch (startup-race fix) loaded");
         CreateThread(NULL, NULL, attach, hinstDLL, NULL, NULL);
     }
     else if (fdwReason == DLL_PROCESS_DETACH)
     {
+        // Not reached if the process is killed with TerminateProcess
+        Log("Process exiting normally");
 
     }
 
