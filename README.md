@@ -23,19 +23,31 @@ T7Patch is required for this plugin to work correctly.
 
 ### 2. Install BO3 Mod Check Bypass
 - Extract all files from `BO3-Modded-Rankup-Plugin.zip` into your BO3 folder
+  (`dsound.dll`, plus `BO3-Mod-Check-Patch.asi` and `BO3-Mod-Check-Patch.ini` in `plugins\`)
 
 ### 3. Launch
 - Launch BO3 as normal via Steam
 - XP and rank progression will now work in modded lobbies
 
 ## 🖥 How It Works
-- Injects into the game via a `.asi` plugin loader.
-- Hooks the mod check function and all known call sites at runtime.
-- Redirects the mod check to always return `false` (no mods loaded) for rank/XP purposes.
+- `dsound.dll` is a minimal ASI loader. It loads `.asi` files from the BO3 folder, `scripts\` and
+  `plugins\` (BO3 folder first, so `t7patchloader.asi` starts before plugins) without touching
+  `BlackOps3.exe` while Arxan is still unpacking it. Ultimate ASI Loader rewrites the exe's import
+  table at that point, which made roughly half of all launches close before booting after the
+  September 2026 update.
+- The plugin waits until T7Patch has installed its Arxan integrity bypass, then hooks the mod
+  check function and all known call sites at runtime.
+- Redirects the mod check to return `false` (no mods loaded) for rank/XP purposes.
 - Modded maps and content continue to work normally.
+- Mods listed in `plugins\BO3-Mod-Check-Patch.ini` get the game's real answer instead (no rank-up
+  for that mod). This is for mods with their own progression that freeze on the loading screen
+  otherwise, e.g. EXTINCTION (3838619905). Add a mod's workshop ID to the list to do the same.
+- Both write a log (`asi-loader.log`, `plugins\BO3-Mod-Check-Patch.log`).
+
+See [BUILDING.md](BUILDING.md) to build `dsound.dll` and the plugin yourself.
 
 ## ⚙️ Features
-- **Compatible with the Feb 2026 game update**.
+- **Compatible with the September 2026 game update**.
 - **Works alongside T7Patch**.
 
 ## 👥 Credits
